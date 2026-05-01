@@ -1,4 +1,8 @@
 from flask import Flask, render_template_string, jsonify, request
+import logging
+import math
+import re
+from numbers import Number
 import numpy as np
 import pandas as pd
 from data_fetch import get_stock_data, get_stock_info, compute_indicators
@@ -6,6 +10,8 @@ from model import train_and_predict, get_signal
 from portfolio import add_stock, remove_stock, get_portfolio_with_live_prices
 
 app = Flask(__name__)
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 HTML = '''<!DOCTYPE html>
 <html lang="en">
@@ -377,7 +383,8 @@ async function analyze(){
   document.getElementById('main-content').style.display='none';
   try{
     const res=await fetch(`/analyze?symbol=${sym}&period=${activePeriod}`);
-    const data=await res.json();
+    const data=await res.json().catch(()=>({error:'Invalid server response.'}));
+    if(!res.ok){showError(data.error||'Request failed. Please try again.');return;}
     if(data.error){showError(data.error);return;}
     renderAll(data);
   }catch(e){showError('Network error. Check connection.');}
@@ -459,8 +466,12 @@ async function addToPortfolio(){
   const qty=parseFloat(document.getElementById('p-qty').value);
   const price=parseFloat(document.getElementById('p-price').value);
   if(!symbol||!qty||!price){showError('Please fill all fields.');return;}
-  const res=await fetch('/portfolio/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({symbol,quantity:qty,buy_price:price})});
-  const data=await res.json();
+  let res,data;
+  try{
+    res=await fetch('/portfolio/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({symbol,quantity:qty,buy_price:price})});
+    data=await res.json().catch(()=>({error:'Invalid server response.'}));
+  }catch(e){showError('Network error. Check connection.');return;}
+  if(!res.ok){showError(data.error||'Request failed. Please try again.');return;}
   if(data.error){showError(data.error);return;}
   document.getElementById('p-symbol').value='';
   document.getElementById('p-qty').value='';
@@ -469,13 +480,21 @@ async function addToPortfolio(){
 }
 
 async function removeFromPortfolio(symbol){
-  await fetch('/portfolio/remove',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({symbol})});
+  try{
+    const res=await fetch('/portfolio/remove',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({symbol})});
+    const data=await res.json().catch(()=>({error:'Invalid server response.'}));
+    if(!res.ok||data.error){showError(data.error||'Failed to remove stock.');return;}
+  }catch(e){showError('Network error. Check connection.');return;}
   await refreshPortfolio();
 }
 
 async function refreshPortfolio(){
-  const res=await fetch('/portfolio');
-  renderPortfolio(await res.json());
+  try{
+    const res=await fetch('/portfolio');
+    const data=await res.json().catch(()=>({error:'Invalid server response.'}));
+    if(!res.ok||data.error){showError(data.error||'Failed to load portfolio.');return;}
+    renderPortfolio(data);
+  }catch(e){showError('Network error. Check connection.');}
 }
 
 function renderPortfolio(data){
@@ -526,6 +545,60 @@ def safe_list(series, round_digits=4):
     ]
 
 
+def make_json_safe(value):
+    if value is None:
+        return None
+    if isinstance(value, (np.floating, float)):
+        return None if math.isnan(float(value)) or math.isinf(float(value)) else float(value)
+    if isinstance(value, (np.integer, int)):
+        return int(value)
+    if isinstance(value, (np.bool_, bool)):
+        return bool(value)
+    if isinstance(value, (pd.Timestamp,)):
+        return value.isoformat()
+    if isinstance(value, (pd.Series,)):
+        return [make_json_safe(v) for v in value.tolist()]
+    if isinstance(value, (np.ndarray, list, tuple, set)):
+        return [make_json_safe(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): make_json_safe(v) for k, v in value.items()}
+    if pd.isna(value):
+        return None
+    if isinstance(value, Number):
+        return float(value) if not float(value).is_integer() else int(value)
+    return value
+
+
+def safe_json_response(payload, status=200):
+    return jsonify(make_json_safe(payload)), status
+
+
+def clean_dict_values(data):
+    if not isinstance(data, dict):
+        return {}
+    return make_json_safe(data)
+
+
+def normalize_symbol(raw_symbol):
+    symbol = (raw_symbol or "").upper().strip()
+    if not symbol:
+        return None
+    if not re.fullmatch(r"[A-Z0-9._\-]+", symbol):
+        return None
+    return symbol
+
+
+@app.before_request
+def log_request_start():
+    logger.debug("Request started: %s %s", request.method, request.path)
+
+
+@app.errorhandler(Exception)
+def handle_global_exception(err):
+    logger.exception("Unhandled global exception on %s %s", request.method, request.path, exc_info=err)
+    return safe_json_response({"error": "Internal server error."}, 500)
+
+
 @app.route("/")
 def index():
     return render_template_string(HTML)
@@ -533,74 +606,98 @@ def index():
 
 @app.route("/analyze")
 def analyze():
-    symbol = request.args.get("symbol", "").upper().strip()
-    period = request.args.get("period", "2y")
-    if not symbol:
-        return jsonify({"error": "Please enter a stock symbol."})
-    if "." not in symbol:
-        symbol_to_fetch = symbol + ".NS"
-    else:
-        symbol_to_fetch = symbol
-    df, err = get_stock_data(symbol_to_fetch, period=period)
-    if (err or df is None) and "." not in symbol:
-        symbol_to_fetch = symbol + ".BO"
+    try:
+        symbol = normalize_symbol(request.args.get("symbol", ""))
+        period = request.args.get("period", "2y")
+        if not symbol:
+            return safe_json_response({"error": "Please enter a valid stock symbol."}, 400)
+        if "." not in symbol:
+            symbol_to_fetch = symbol + ".NS"
+        else:
+            symbol_to_fetch = symbol
+        logger.debug("Analyze request: symbol=%s period=%s", symbol, period)
         df, err = get_stock_data(symbol_to_fetch, period=period)
-    if err or df is None:
-        return jsonify({"error": f"Could not find '{symbol}' on NSE or BSE."})
-    df = compute_indicators(df)
-    info = get_stock_info(symbol_to_fetch)
-    pred_df, accuracy, model_err = train_and_predict(df, days=30)
-    if model_err or pred_df is None:
-        return jsonify({"error": model_err or "Model training failed."})
-    signal = get_signal(df, pred_df)
-    hist = {
-        "dates": [d.strftime("%Y-%m-%d") for d in df.index],
-        "close": safe_list(df["Close"]), "volume": safe_list(df["Volume"], 0),
-        "ma20": safe_list(df["MA20"]), "ma50": safe_list(df["MA50"]),
-        "bb_upper": safe_list(df["BB_upper"]), "bb_lower": safe_list(df["BB_lower"]),
-        "rsi": safe_list(df["RSI"]), "macd": safe_list(df["MACD"]),
-        "macd_signal": safe_list(df["MACD_signal"]),
-        "macd_hist": safe_list(df["MACD"] - df["MACD_signal"]),
-        "vol_ma20": safe_list(df["Vol_MA20"], 0),
-    }
-    prediction = {
-        "dates": [d.strftime("%Y-%m-%d") for d in pred_df["Date"]],
-        "prices": safe_list(pred_df["Predicted"]),
-    }
-    return jsonify({
-        "symbol": symbol, "exchange": "NSE" if symbol_to_fetch.endswith(".NS") else "BSE",
-        "info": info, "historical": hist, "prediction": prediction,
-        "signal": signal, "accuracy": accuracy,
-    })
+        if (err or df is None) and "." not in symbol:
+            symbol_to_fetch = symbol + ".BO"
+            df, err = get_stock_data(symbol_to_fetch, period=period)
+        if err or df is None:
+            logger.warning("Stock not found for symbol=%s period=%s", symbol, period)
+            return safe_json_response({"error": f"Could not find '{symbol}' on NSE or BSE."}, 404)
+        df = compute_indicators(df)
+        info = clean_dict_values(get_stock_info(symbol_to_fetch))
+        pred_df, accuracy, model_err = train_and_predict(df, days=30)
+        if model_err or pred_df is None:
+            logger.warning("Model training failed for symbol=%s: %s", symbol_to_fetch, model_err)
+            return safe_json_response({"error": model_err or "Model training failed."}, 500)
+        signal = clean_dict_values(get_signal(df, pred_df))
+        hist = {
+            "dates": [d.strftime("%Y-%m-%d") for d in df.index],
+            "close": safe_list(df["Close"]), "volume": safe_list(df["Volume"], 0),
+            "ma20": safe_list(df["MA20"]), "ma50": safe_list(df["MA50"]),
+            "bb_upper": safe_list(df["BB_upper"]), "bb_lower": safe_list(df["BB_lower"]),
+            "rsi": safe_list(df["RSI"]), "macd": safe_list(df["MACD"]),
+            "macd_signal": safe_list(df["MACD_signal"]),
+            "macd_hist": safe_list(df["MACD"] - df["MACD_signal"]),
+            "vol_ma20": safe_list(df["Vol_MA20"], 0),
+        }
+        prediction = {
+            "dates": [d.strftime("%Y-%m-%d") for d in pred_df["Date"]],
+            "prices": safe_list(pred_df["Predicted"]),
+        }
+        return safe_json_response({
+            "symbol": symbol, "exchange": "NSE" if symbol_to_fetch.endswith(".NS") else "BSE",
+            "info": info, "historical": hist, "prediction": prediction,
+            "signal": signal, "accuracy": accuracy,
+        })
+    except Exception:
+        logger.exception("Unhandled error in /analyze")
+        return safe_json_response({"error": "Internal server error while analyzing stock."}, 500)
 
 
 @app.route("/portfolio")
 def portfolio():
-    holdings, total_invested, total_current, total_pnl, total_pnl_pct = get_portfolio_with_live_prices()
-    return jsonify({
-        "holdings": holdings, "total_invested": total_invested,
-        "total_current": total_current, "total_pnl": total_pnl, "total_pnl_pct": total_pnl_pct,
-    })
+    try:
+        holdings, total_invested, total_current, total_pnl, total_pnl_pct = get_portfolio_with_live_prices()
+        return safe_json_response({
+            "holdings": holdings, "total_invested": total_invested,
+            "total_current": total_current, "total_pnl": total_pnl, "total_pnl_pct": total_pnl_pct,
+        })
+    except Exception:
+        logger.exception("Unhandled error in /portfolio")
+        return safe_json_response({"error": "Failed to load portfolio."}, 500)
 
 
 @app.route("/portfolio/add", methods=["POST"])
 def portfolio_add():
-    data = request.get_json()
-    symbol = data.get("symbol", "").upper().strip()
-    quantity = float(data.get("quantity", 0))
-    buy_price = float(data.get("buy_price", 0))
-    if not symbol or quantity <= 0 or buy_price <= 0:
-        return jsonify({"error": "Invalid input."})
-    add_stock(symbol, quantity, buy_price)
-    return jsonify({"success": True})
+    try:
+        data = request.get_json(silent=True) or {}
+        symbol = normalize_symbol(data.get("symbol", ""))
+        quantity = float(data.get("quantity", 0))
+        buy_price = float(data.get("buy_price", 0))
+        if not symbol or quantity <= 0 or buy_price <= 0:
+            return safe_json_response({"error": "Invalid input."}, 400)
+        add_stock(symbol, quantity, buy_price)
+        return safe_json_response({"success": True})
+    except (TypeError, ValueError):
+        logger.warning("Invalid payload for /portfolio/add")
+        return safe_json_response({"error": "Invalid input."}, 400)
+    except Exception:
+        logger.exception("Unhandled error in /portfolio/add")
+        return safe_json_response({"error": "Failed to add stock to portfolio."}, 500)
 
 
 @app.route("/portfolio/remove", methods=["POST"])
 def portfolio_remove():
-    data = request.get_json()
-    symbol = data.get("symbol", "").upper().strip()
-    remove_stock(symbol)
-    return jsonify({"success": True})
+    try:
+        data = request.get_json(silent=True) or {}
+        symbol = normalize_symbol(data.get("symbol", ""))
+        if not symbol:
+            return safe_json_response({"error": "Symbol is required."}, 400)
+        remove_stock(symbol)
+        return safe_json_response({"success": True})
+    except Exception:
+        logger.exception("Unhandled error in /portfolio/remove")
+        return safe_json_response({"error": "Failed to remove stock from portfolio."}, 500)
 
 
 if __name__ == "__main__":
