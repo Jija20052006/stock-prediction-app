@@ -181,21 +181,5 @@ Any stock listed on **NSE** (National Stock Exchange) or **BSE** (Bombay Stock E
 - [ ] Multi-user authentication
 - [x] Deploy on cloud (Render) ✅
 
----
 
-## 👨‍💻 Author
 
-**Shivam Kumar Gupta**
-- GitHub: [@shivamskg2004](https://github.com/shivamskg2004)
-- LinkedIn: [Shivam Kumar Gupta](https://www.linkedin.com/in/shivam-kumar-gupta-23b48731b)
----
-
-## 📄 License
-
-This project is open source and available under the [MIT License](LICENSE).
-
----
-
-## ⭐ If you found this helpful, please give it a star!
-
-> Built with ❤️ for learning Data Science and Web Development
